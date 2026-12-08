@@ -10,14 +10,16 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedKFold
 
+from .. import fdp as F
 from .. import policies as P
 from ..comparators import run_baselines
-from ..controls import augment
+from ..controls import augment, build_controls
 from ..dependence import block_shadow, gaussian_knockoffs, leader_clusters
 from ..device import device
 from ..metrics import evaluate
 from ..preprocessing import FoldPrep
 from ..rankers import run_rankers
+from .baselines import BASELINES, run_extended
 from .data import load_dataset
 from .models import MODELS, ModelUnavailable
 
@@ -29,15 +31,18 @@ DEFAULT_CFG = dict(
     cvk=True, stab_B=0, stab_pi=0.6, stab_frac=0.8, max_n=20000,
     # --- extensiones (ver docs/DISENO_PROTOCOLO.md §Extensiones)
     ablations=False,                       # ablaciones del protocolo (costo ~0, usa los mismos puntajes)
-    baselines=[],                          # subconjunto de ["BORUTA", "NABFS"]
+    baselines=[],                          # subconjunto de ["BORUTA", "NABFS"] y de bench.baselines.BASELINES
+    baselines_heavy=[],                    # baselines costosos: solo se ejecutan en rep 0 (5 folds)
     boruta_iter=25, boruta_budget=420.0, nabfs_boot=20, nabfs_noise=7,
     pass2=False,                           # Block-Shadow + knockoffs gaussianos (2ª pasada de rankers)
     block_thr=0.5, ko_pmax=2000, ko_q=0.10, ko_stats=("borda", "xgb_gain"),
+    fdp_q=[], fdp_B=0,                     # modo FDP objetivo (decoyfs.fdp): niveles q y réplicas de señuelos para e-BH
+    fdp_draws=None, fdp_decoys=None, fdp_variants=None, fdp_ko=True,   # ver _fdp_sets
     model_plan=[],                         # evaluaciones extra: dict(models, policies|None, reps|None, max_p|None)
 )
 
 UNAVAILABLE = set()                        # modelos opcionales que fallaron (paquete/licencia): se omiten sin abortar
-OWN_TIME = ("CTRL_STAB", "BORUTA", "NABFS")
+OWN_TIME = ("CTRL_STAB", "BORUTA", "NABFS") + tuple(BASELINES)
 
 
 def _append(path, rows):
@@ -61,6 +66,65 @@ def _one_run(Ztr, ytr, k, seed, cfg):
     t_ctrl = time.perf_counter() - t0
     scores, times, errors = run_rankers(Xa, ytr, k, seed, cfg["methods"])
     return Xa, idx, scores, times, errors, t_ctrl
+
+
+FDP_FAMILY_TAG = {"shadow": "", "block": "_BLK", "gknock": "_GKO"}
+
+
+def _fdp_variant_kw(var):
+    """``"" | "M" | "PI" | "MPI"`` -> keyword arguments of :func:`decoyfs.fdp.select_pooled`."""
+    if var not in ("", "M", "PI", "MPI"):
+        raise ValueError(f"Unknown fdp variant {var!r}; use '', 'M', 'PI' or 'MPI'.")
+    return dict(matched="M" in var, pi0="storey" if "PI" in var else None)
+
+
+def _fdp_sets(Ztr, ytr, k, seed, cfg, idx, scores, t_rank=0.0):
+    """Target-FDP policies (``decoyfs.fdp``).
+
+    For every decoy family in ``fdp_decoys`` it draws ``max(fdp_draws)`` independent decoy sets (for Shadow the first
+    draw is the main run) and builds ``CTRL_TD{n}{variant}{family}_q{q}`` with the first ``n`` draws, for each variant
+    in ``fdp_variants`` (``""`` plain, ``"M"`` matched averaging, ``"PI"`` Storey pi0, ``"MPI"`` both). With
+    ``fdp_ko`` it also returns knockoff+ and e-BH on the Shadow draws (documented negative result).
+    """
+    draws = sorted(set(cfg.get("fdp_draws") or [n for n in (4, cfg["fdp_B"]) if n >= 1]))
+    nmax = max(draws)
+    out = {}
+    for fi, fam in enumerate(cfg.get("fdp_decoys") or ["shadow"]):
+        if fam == "gknock" and Ztr.shape[1] > cfg["ko_pmax"]:
+            continue
+        Rs, Ss, Ws, dt = [], [], [], []
+        for b in range(nmax):
+            t0 = time.perf_counter()
+            if fam == "shadow" and b == 0:
+                sc, ib = scores, idx
+            elif fam == "shadow":
+                _, ib, sc, _, _, _ = _one_run(Ztr, ytr, k, seed + 7919 * b, cfg)
+            else:
+                rng = np.random.default_rng(seed + 7919 * b + 104729 * (fi + 1))
+                Xb, ib = build_controls(Ztr, rng, ("random", fam), block_thr=cfg["block_thr"], seed=seed)
+                sc, _, _ = run_rankers(Xb, ytr, k, seed + 7919 * b + 104729 * (fi + 1), cfg["methods"])
+            cb = P.consensus(sc)
+            Rs.append(cb[ib["real"]])
+            Ss.append(cb[ib["shad"]])
+            if fam == "shadow":
+                Ws.append(F.paired_statistic(cb, ib))
+            dt.append(0.0 if (fam == "shadow" and b == 0) else time.perf_counter() - t0)
+        tag = FDP_FAMILY_TAG[fam]
+        for n in draws:
+            extra_t = max(0.0, float(sum(dt[:n])) - (t_rank if fam != "shadow" else 0.0))
+            for var in cfg.get("fdp_variants") or [""]:
+                kw = _fdp_variant_kw(var)
+                for q in cfg["fdp_q"]:
+                    qt = f"q{int(round(100 * q)):02d}"
+                    out[f"CTRL_TD{n}{var}{tag}_{qt}"] = (F.select_pooled(Rs[:n], Ss[:n], q, **kw), extra_t)
+        if fam == "shadow" and cfg.get("fdp_ko", True):
+            tmax = float(sum(dt))
+            for q in cfg["fdp_q"]:
+                qt = f"q{int(round(100 * q)):02d}"
+                out[f"CTRL_KO_{qt}"] = (F.select_knockoff(Ws[0], q), 0.0)
+                if nmax > 1:
+                    out[f"CTRL_EBH_{qt}"] = (F.select_ebh(Ws, q), tmax)
+    return out
 
 
 def _pass2(Ztr, ytr, Xa, idx, k, seed, cfg):
@@ -137,7 +201,10 @@ def run_dataset(name, out_dir, cfg, log=print, tracker=None):
                             log(f"   ! pasada 2 con errores en rankers: {list(err2)}")
                     except Exception as e:  # noqa: BLE001
                         log(f"   ! pasada 2 omitida en {name} rep{rep} fold{fold}: {repr(e)[:160]}")
-                for bn, (sel, t) in run_baselines(Ztr, ytr, seed, cfg).items():
+                if cfg["fdp_q"]:
+                    extra.update(_fdp_sets(Ztr, ytr, k, seed, cfg, idx, scores, t_rank))
+                bl_cfg = {**cfg, "baselines": [b for b in cfg["baselines"] if rep == 0 or b not in cfg["baselines_heavy"]]}
+                for bn, (sel, t) in {**run_baselines(Ztr, ytr, seed, bl_cfg), **run_extended(Ztr, ytr, seed, bl_cfg)}.items():
                     if bn.endswith("_ERR"):
                         log(f"   ! baseline {bn[:-4]} falló: {t}")
                     else:
@@ -171,7 +238,7 @@ def run_dataset(name, out_dir, cfg, log=print, tracker=None):
                     srows.append(row)
 
                 # ---- evaluación: plan principal (todos los modelos/políticas) + planes de sensibilidad
-                plans = [dict(models=cfg["models"], policies=None, reps=None, max_p=None)] + list(cfg["model_plan"])
+                plans = [dict(models=cfg["models"], policies=cfg.get("eval_policies"), reps=None, max_p=None)] + list(cfg["model_plan"])
                 rrows = []
                 for plan in plans:
                     if plan.get("reps") is not None and rep not in plan["reps"]:

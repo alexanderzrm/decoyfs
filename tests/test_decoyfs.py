@@ -251,4 +251,4 @@ def test_estimate_fdp_function():
 
 
 def test_version():
-    assert decoyfs.__version__ == "0.1.1"
+    assert decoyfs.__version__ == "0.2.0"

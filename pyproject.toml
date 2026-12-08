@@ -9,7 +9,7 @@ description = "Decoy-referenced feature selection: Random and Shadow control fea
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Nestor A. Zermeño Campos", email = "nestor.zermeno@uabc.edu.mx" }]
+authors = [{ name = "Nestor A. ZermeÃ±o Campos", email = "nestor.zermeno@uabc.edu.mx" }]
 keywords = ["feature selection", "decoy features", "shadow features", "random probes", "boruta", "scikit-learn", "tabular"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -39,7 +39,27 @@ bench = [
     "ipykernel>=6.29",
 ]
 bench-extra = ["pytabkit>=1.5"]
+paper-b = [
+    "statsmodels>=0.14",
+    "matplotlib>=3.8",
+    "seaborn>=0.13",
+    "openml>=0.14",
+    "ucimlrepo",
+    "truststore",
+    "pyarrow",
+    "lightgbm>=4",
+    "shap>=0.45",
+    "skrebate>=0.8",
+    "Boruta>=0.3",
+    "BorutaShap>=1.0",
+    "lassonet>=0.0.22",
+    "stg>=0.1.2",
+]
+gui = ["streamlit>=1.50", "plotly>=5.20", "kaleido>=1.0", "openpyxl>=3.1", "pyarrow>=14", "xgboost>=2.0"]
 dev = ["pytest>=8", "ruff>=0.5", "build>=1.2", "twine>=5"]
+
+[project.scripts]
+decoyfs-gui = "decoyfs.app.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/alexanderzrm/decoyfs"
@@ -52,7 +72,7 @@ version = { attr = "decoyfs.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-decoyfs = ["py.typed"]
+decoyfs = ["py.typed", "app/assets/*.png", "app/assets/*.ico"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

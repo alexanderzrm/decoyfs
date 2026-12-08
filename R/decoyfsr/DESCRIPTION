@@ -1,0 +1,21 @@
+Package: decoyfsr
+Type: Package
+Title: Decoy-Referenced Feature Selection for Tabular Classification
+Version: 0.2.0
+Authors@R: person("Nestor A.", "Zermeño Campos", email = "nestor.zermeno@uabc.edu.mx", role = c("aut", "cre"))
+Description: R interface to the 'DecoyFS' Python library. Features are kept only
+    if they score higher than decoy columns (random probes and permuted shadow
+    copies of the data) under one or several ranking methods. The package also
+    compares the resulting subset with other selection strategies by
+    cross-validation, repeating the selection inside every training fold, and
+    writes a report with the tables, the reduced data set and a methods text.
+    It is a thin wrapper that calls Python through 'reticulate'.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.0)
+Imports: reticulate (>= 1.34), utils
+Suggests: testthat (>= 3.0.0)
+Config/testthat/edition: 3
+URL: https://github.com/alexanderzrm/decoyfs
+BugReports: https://github.com/alexanderzrm/decoyfs/issues
+RoxygenNote: 7.3.2

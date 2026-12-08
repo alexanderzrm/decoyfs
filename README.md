@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/decoyfs-logo-dark-bg.svg">
+    <img alt="DecoyFS" src="docs/logo/decoyfs-logo-light-bg.svg" width="220">
+  </picture>
+</p>
+
 # DecoyFS
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24100378.svg)](https://doi.org/10.5281/zenodo.24100378)
@@ -8,7 +15,7 @@
 * **Random probes**: pure-noise columns. A feature must outscore the best probe.
 * **Shadow features**: each real column independently permuted. A feature must outscore the `1 - alpha` quantile of its shadows.
 * **Heterogeneous rankers** (ANOVA, chi², mutual information, ReliefF, random forest, XGBoost gain, L1 logistic regression) vote; a **policy** (`all`, `majority`, `any`, an integer or your own function) turns the votes into the subset.
-* **Modular by design**: add or remove rankers and policies (via ``register_ranker`` / ``register_policy``), and choose among the ``random``, ``shadow`` and ``block`` controls. Boruta-style, CV-k and fixed-k comparators are bundled so you can compare on your own data.
+* **Every block is swappable**: the pipeline has nine modules (preprocessing, decoy controls, rankers, confirmation rule, aggregation, policy, comparators, downstream models, metrics). For each one you choose a built-in method by name or plug in your own function or class. Boruta-style, CV-k and fixed-k comparators are bundled so you can compare on your own data.
 
 > Honest scope. In our benchmark (74 datasets, 5×2 CV, 4 downstream models) DecoyFS is **non-inferior (margin 0.01 AUROC) to using all features and to the comparators**, keeps roughly half of the features (median), is **~10× cheaper than Boruta-style selection** (median time ratio), and is **auditable and tunable** (`policy` moves you along the precision–recall frontier). It does **not** beat Boruta in false-discovery proportion or parsimony; the empirical null-pass rate it reports is a proxy, not a formal FDR guarantee. See the paper for details.
 
@@ -17,7 +24,10 @@
 ```bash
 pip install decoyfs            # core (numpy, scipy, pandas, scikit-learn, xgboost, torch)
 pip install "decoyfs[bench]"   # + benchmark harness (OpenML, statsmodels, matplotlib, jupyter)
+pip install "decoyfs[gui]"     # + point-and-click interface: run `decoyfs-gui`
 ```
+
+**No programming?** A Windows installer and a browser interface are in `installers/windows` and `docs/gui.md`. **R users:** the wrapper package is in `R/decoyfsr` (`decoy_select()`); see its README.
 
 Python ≥ 3.10. A GPU is optional: if `torch` / `xgboost` can use CUDA they will, otherwise everything runs on CPU. For exactly pinned versions use `benchmarks/requirements-lock.txt` (tested on Python 3.11).
 
@@ -36,7 +46,7 @@ sel.null_pass_rate_         # fraction of decoys that would have been selected (
 sel.fdp_estimate_          # target-decoy estimate of the false-discovery proportion: {"shadow": ..., "vote": ...}
 ```
 
-`fdp_estimate_["vote"]` is an empirical estimate, not a guarantee: in a simulation of 1,200 scenarios it correlated with the true FDP at Spearman 0.58 (mean absolute error 0.19), ordered the policies well within a dataset, and was least reliable for n ≲ 300 and XOR-like signals. Read it as the relative price of each `policy`, not as an FDR. It is NaN with the stability filter, Block-Shadow, or custom/callable policies.
+`fdp_estimate_["vote"]` is an empirical estimate, not a guarantee: in a simulation of 1,200 scenarios it correlated with the true FDP at Spearman 0.58 (mean absolute error 0.19), ordered the policies well within a dataset, and was least reliable for n ≲ 300 and XOR-like signals. Read it as the relative price of each `policy`, not as an FDR. It is NaN with the stability filter, Block-Shadow, custom/callable policies, or a custom confirmation rule or aggregator.
 
 It is a scikit-learn transformer, so it works in a `Pipeline`:
 
@@ -72,6 +82,58 @@ DecoySelector(rankers=("anova", "rf", "mean_gap"), policy="top10").fit(X, y)
 
 A ranker is any function `fn(X, y) -> one score per column` (higher = more relevant). See [docs/extending.md](docs/extending.md) and the block diagram in [docs/architecture.md](docs/architecture.md).
 
+**All nine modules are pluggable.** Pick the method of each one by name, or plug in your own function/class (inputs and outputs are documented and validated in [docs/extending.md](docs/extending.md)):
+
+```python
+import decoyfs
+decoyfs.list_modules()          # what is available in each module
+
+DecoySelector(
+    preprocessor="standard",                 # 1 preprocessing        register_preprocessor
+    controls=("random", "shadow"),           # 2 decoy controls       register_control
+    rankers=("anova", "rf", "mean_gap"),     # 3 rankers              register_ranker (see above)
+    confirmation="quantile",                 # 4 confirmation rule    register_confirmation
+    aggregation="zmean",                     # 5 aggregation          register_aggregator / register_stability
+    policy="majority",                       # 6 policy               register_policy
+)
+# 7 comparators (register_comparator, ExternalSelector), 8 downstream models (register_model) and
+# 9 metrics (register_metric) plug into compare_selectors(...); see examples/custom_modules.py
+```
+
+### Use an external selection method
+
+Any outside selector (a scikit-learn selector or your own function) can be wrapped with `ExternalSelector` and used like a DecoyFS selector: `fit`, `transform`, `support_`, inside a `Pipeline`, or in `compare_selectors`.
+
+```python
+import numpy as np
+from sklearn.feature_selection import SelectKBest, f_classif
+from decoyfs import ExternalSelector, DecoySelector, compare_selectors
+
+# 1) A scikit-learn selector: anything with fit(Z, y) and get_support()
+kbest = ExternalSelector(SelectKBest(f_classif, k=10)).fit(X_train, y_train)
+kbest.support_                 # boolean mask over the original columns
+X_small = kbest.transform(X_test)
+
+# 2) Your own function: receives the preprocessed matrix Z (float32, no NaN) and the integer labels y,
+#    and returns the selected column indices OR a boolean mask with one entry per column of Z
+def top5_by_correlation(Z, y):
+    corr = np.abs([np.corrcoef(Z[:, j], y)[0, 1] for j in range(Z.shape[1])])
+    return np.argsort(-corr)[:5]
+
+mine = ExternalSelector(top5_by_correlation).fit(X_train, y_train)
+
+# 3) Compare them with DecoyFS under the same folds and the same downstream model
+df = compare_selectors(X, y, {
+    "all": "all",
+    "decoyfs": DecoySelector(),
+    "kbest": SelectKBest(f_classif, k=10),     # no wrapper needed inside compare_selectors
+    "mine": top5_by_correlation,
+}, model="logreg", cv=5)
+df.groupby("selector").mean(numeric_only=True)
+```
+
+The function must select at least one feature and return valid, unique indices (or a mask of the right length); otherwise it raises an error that says what was expected. To reuse it by name, run `register_comparator("top5_corr", top5_by_correlation)` and then pass `"top5_corr"` to `compare_selectors`.
+
 ### Compare with other selectors on your data
 
 ```python
@@ -83,9 +145,13 @@ df = compare_selectors(X, y, {
     "fixed25": FixedKSelector(k=0.25),
     "cvk_1se": CVKSelector(),
     "boruta_style": BorutaSelector(),
+    "kbest": SelectKBest(f_classif, k=10),            # any scikit-learn selector
+    "mine": lambda Z, y: my_selection_indices(Z, y),  # or any function Z, y -> indices / boolean mask
 }, model="xgb", cv=5)
 df.groupby("selector").mean(numeric_only=True)
 ```
+
+`model` also accepts a classifier instance (`SVC(probability=True)`) or a registered name, and `metrics=` your own `fn(y_true, proba)`.
 
 `BorutaSelector` is a **Boruta-style re-implementation** (XGBoost gain importance, shadow features, binomial test with Bonferroni correction), the one used in the paper. It is not the `BorutaPy` package.
 

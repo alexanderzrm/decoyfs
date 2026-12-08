@@ -280,3 +280,160 @@ def maxn_sensitivity(res_sub, res_full, model="xgb", ref="ALL", metric="auroc", 
         rows.append(dict(policy=c, n_datasets=len(common), d_sub=da.mean(), d_full=db.mean(), gap=da.mean() - db.mean(),
                          spearman_ds=stats.spearmanr(da, db).statistic if len(common) > 3 else np.nan))
     return pd.DataFrame(rows).set_index("policy") if rows else pd.DataFrame()
+
+
+# ---------------------------------------------------------------- Paper B: confirmatory analysis (B1-B5)
+def bayes_signed_rank(d, rope=0.01, n_samples=5000, s=0.5, seed=0):
+    """Bayesian signed-rank test (Benavoli et al. 2014/2017) on per-dataset differences ``d = a - b``.
+
+    Dirichlet-process posterior with a prior pseudo-observation at 0 of weight ``s``. Returns the posterior mean of the
+    probabilities that the (Walsh-average) difference is < -rope (``p_left``: b better), inside the ROPE (``p_rope``) or
+    > rope (``p_right``: a better), and the fraction of posterior samples in which each region is the most probable."""
+    d = np.asarray(d, float)
+    d = d[~np.isnan(d)]
+    if len(d) < 2:
+        return dict(p_left=np.nan, p_rope=np.nan, p_right=np.nan, win_left=np.nan, win_rope=np.nan, win_right=np.nan)
+    z = np.concatenate([[0.0], d])
+    avg = (z[:, None] + z[None, :]) / 2
+    masks = [avg < -rope, np.abs(avg) <= rope, avg > rope]
+    rng = np.random.default_rng(seed)
+    w = rng.dirichlet(np.concatenate([[s], np.ones(len(d))]), size=n_samples)
+    theta = np.stack([np.einsum("mi,ij,mj->m", w, m.astype(float), w) for m in masks], axis=1)
+    wins = np.bincount(theta.argmax(1), minlength=3) / n_samples
+    return dict(p_left=theta[:, 0].mean(), p_rope=theta[:, 1].mean(), p_right=theta[:, 2].mean(),
+                win_left=wins[0], win_rope=wins[1], win_right=wins[2])
+
+
+def _rename_bayes(b):
+    """Name the Bayesian regions for ``d = policy - reference``: left = reference better, right = policy better."""
+    return {k.replace("left", "ref_better").replace("right", "policy_better"): v for k, v in b.items()}
+
+
+def pairwise_vs(res, model, ref, policies, metric="auroc", rope=0.01, strata=None, B=2000):
+    """B2: each policy against ``ref`` on the datasets where both have results (a failed baseline does not shrink the
+    others' sample). ``strata`` is an optional Series dataset -> label that adds per-stratum rows. Wilcoxon two-sided,
+    Holm over the policies of each stratum, bootstrap CI of the mean difference and Bayesian signed-rank test.
+    ``d = policy - ref`` (positive: the policy is better than the reference)."""
+    t = res[res.model == model].groupby(["dataset", "policy"])[metric].mean().unstack()
+    groups = {"all": t.index}
+    if strata is not None:
+        for lab in sorted(set(strata.dropna())):
+            groups[str(lab)] = t.index.intersection(strata[strata == lab].index)
+    rows = []
+    for gname, idx in groups.items():
+        for c in policies:
+            if c == ref or c not in t or ref not in t:
+                continue
+            d = (t.loc[idx, c] - t.loc[idx, ref]).dropna()
+            if len(d) < 5:
+                continue
+            p = stats.wilcoxon(d, zero_method="zsplit").pvalue if np.any(d != 0) else 1.0
+            lo, hi = bootstrap_ci(d.values, B)
+            rows.append(dict(stratum=gname, policy=c, n=len(d), mean_diff=d.mean(), ci_lo=lo, ci_hi=hi,
+                             median_diff=d.median(), wins=int((d > 0).sum()), ties=int((d == 0).sum()),
+                             losses=int((d < 0).sum()), p_wilcoxon=p, **_rename_bayes(bayes_signed_rank(d.values, rope))))
+    out = pd.DataFrame(rows)
+    if len(out):
+        out["p_holm"] = out.groupby("stratum").p_wilcoxon.transform(lambda s: holm(s.values))
+    return out
+
+
+def noninferiority_by_model(res, policy, ref="ALL", models=("logreg", "knn", "xgb", "mlp"), metric="auroc", delta=0.01,
+                            B=5000):
+    """B1: H0 'policy is worse than ref by more than delta', one-sided Wilcoxon on per-dataset differences, Holm over
+    models. ``noninferior`` is True when the adjusted p < 0.05; ``ci_lo`` is the bootstrap 95% lower bound of the mean."""
+    rows = []
+    for m in models:
+        pv = pivot(res, m, metric, [policy, ref], min_cov=0.0)
+        if policy not in pv or ref not in pv or len(pv) < 5:
+            continue
+        d = (pv[policy] - pv[ref]).values
+        p = stats.wilcoxon(d + delta, alternative="greater", zero_method="zsplit").pvalue
+        lo, hi = bootstrap_ci(d, B)
+        rows.append(dict(model=m, n=len(d), mean_diff=d.mean(), median_diff=float(np.median(d)), ci_lo=lo, ci_hi=hi,
+                         p_noninf=p, wins=int((d > 0).sum()), losses=int((d < 0).sum())))
+    out = pd.DataFrame(rows)
+    if len(out):
+        out["p_noninf_holm"] = holm(out.p_noninf.values)
+        out["noninferior"] = out.p_noninf_holm < 0.05
+    return out
+
+
+def time_ratio(sets, policies, ref):
+    """B3: geometric mean over datasets of t_select(policy) / t_select(ref), with the bootstrap CI of the log-ratio."""
+    t = sets.groupby(["dataset", "policy"]).t_select.mean().unstack()
+    rows = []
+    for c in policies:
+        if c == ref or c not in t or ref not in t:
+            continue
+        r = (t[c] / t[ref]).replace([np.inf, -np.inf], np.nan).dropna()
+        r = r[r > 0]
+        if len(r) < 5:
+            continue
+        lo, hi = bootstrap_ci(np.log(r.values), 2000)
+        rows.append(dict(policy=c, n=len(r), time_ratio_gmean=float(np.exp(np.log(r).mean())),
+                         ci_lo=float(np.exp(lo)), ci_hi=float(np.exp(hi)), t_select_median_s=float(t[c].median())))
+    return pd.DataFrame(rows).set_index("policy") if rows else pd.DataFrame()
+
+
+def pareto_front(tab, maximize=(), minimize=(), tol=None):
+    """Non-dominated rows of ``tab`` (index = policy): no other row is at least as good in every objective and strictly
+    better in one. ``tol`` (dict objective -> margin) turns this into epsilon-dominance: a row dominates another only if
+    it is not worse by more than the margin in any objective and better by more than the margin in at least one, so
+    differences below the margin (noise) do not decide the front. Rows with a missing objective are never on the front."""
+    cols = list(maximize) + list(minimize)
+    sign = np.array([1.0] * len(maximize) + [-1.0] * len(minimize))
+    eps = np.array([(tol or {}).get(c, 0.0) for c in cols], float)
+    v = tab[cols].to_numpy(float) * sign
+    ok = ~np.isnan(v).any(1)
+    front = np.zeros(len(tab), bool)
+    for i in np.where(ok)[0]:
+        dom = ok & np.all(v >= v[i] - eps, axis=1) & np.any(v > v[i] + eps, axis=1)
+        dom[i] = False
+        front[i] = not dom.any()
+    return pd.Series(front, index=tab.index, name="pareto")
+
+
+def replicability(pv_dev, pv_blind, ref, policies=None, B=5000):
+    """B4: per policy, mean difference vs ``ref`` in development and in the blind collection, whether the blind mean
+    falls inside the development bootstrap CI, and the shrinkage (blind / dev). Returns ``(table, summary)`` where
+    ``summary`` has the Spearman correlation between the two sets of differences and the winner's-curse gap (mean
+    development advantage minus mean blind advantage of the 3 best policies in development)."""
+    cols = [c for c in (policies or pv_dev.columns) if c in pv_dev and c in pv_blind and c != ref]
+    rows = []
+    for c in cols:
+        dd = (pv_dev[c] - pv_dev[ref]).dropna().values
+        db = (pv_blind[c] - pv_blind[ref]).dropna().values
+        if len(dd) < 5 or len(db) < 5:
+            continue
+        lo, hi = bootstrap_ci(dd, B)
+        blo, bhi = bootstrap_ci(db, B)
+        rows.append(dict(policy=c, n_dev=len(dd), n_blind=len(db), d_dev=dd.mean(), dev_lo=lo, dev_hi=hi,
+                         d_blind=db.mean(), blind_lo=blo, blind_hi=bhi, blind_in_dev_ci=bool(lo <= db.mean() <= hi),
+                         shrinkage=db.mean() / dd.mean() if abs(dd.mean()) > 1e-4 else np.nan))
+    t = pd.DataFrame(rows).set_index("policy") if rows else pd.DataFrame()
+    summ = {}
+    if len(t) >= 4:
+        summ["spearman_dev_blind"] = float(stats.spearmanr(t.d_dev, t.d_blind).statistic)
+        top = t.sort_values("d_dev", ascending=False).head(3)
+        summ["winners_curse_gap_top3"] = float(top.d_dev.mean() - top.d_blind.mean())
+        summ["top3"] = ",".join(top.index)
+    return t, summ
+
+
+def fdp_summary(sets, policies=None, targets=(0.05, 0.10, 0.20), B=2000):
+    """B5: FDP on synthetic scenarios with known truth: mean per dataset, bootstrap CI over datasets and the share of
+    datasets with FDP <= each target."""
+    s = sets.dropna(subset=["fdp"]) if "fdp" in sets else pd.DataFrame()
+    if s.empty:
+        return pd.DataFrame()
+    g = s.groupby(["policy", "dataset"]).fdp.mean().reset_index()
+    rows = []
+    for pol, h in g.groupby("policy"):
+        if policies and pol not in policies:
+            continue
+        lo, hi = bootstrap_ci(h.fdp.values, B)
+        rows.append(dict(policy=pol, n_datasets=len(h), fdp_mean=h.fdp.mean(), ci_lo=lo, ci_hi=hi,
+                         **{f"share_fdp_le_{t}": float((h.fdp <= t).mean()) for t in targets}))
+    return pd.DataFrame(rows).set_index("policy").sort_values("fdp_mean")
+

@@ -6,12 +6,15 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.utils.validation import check_is_fitted
 
-from .preprocessing import FoldPrep
+from .preprocessing import check_preprocessed, resolve_preprocessor
 from .validation import DecoyInputError, check_transform_X, check_X_y
 
 
 class BaseSelector(TransformerMixin, BaseEstimator):
     """Base class: ``fit`` validates and preprocesses, subclasses implement :meth:`_select` on the preprocessed matrix.
+
+    Subclasses may declare a ``preprocessor`` constructor parameter (name, class or object; see
+    :func:`decoyfs.register_preprocessor`); without it the default :class:`~decoyfs.preprocessing.FoldPrep` is used.
 
     After ``fit``: ``support_`` (boolean mask over the ORIGINAL columns), ``selected_features_`` (names or indices),
     ``n_features_in_``, ``classes_``, ``preprocessor_`` and ``fit_time_`` (seconds).
@@ -31,11 +34,11 @@ class BaseSelector(TransformerMixin, BaseEstimator):
         elif hasattr(self, "feature_names_in_"):
             del self.feature_names_in_
         self.classes_ = classes
-        self.preprocessor_ = FoldPrep().fit(Xa)
-        keep = self.preprocessor_.keep_
+        self.preprocessor_ = resolve_preprocessor(getattr(self, "preprocessor", "default")).fit(Xa)
+        Z = np.ascontiguousarray(self.preprocessor_.transform(Xa), dtype="float32")
+        keep = check_preprocessed(self.preprocessor_, Xa, Z)
         if len(keep) < 2:
             raise DecoyInputError("Fewer than two non-constant features remain after preprocessing.")
-        Z = self.preprocessor_.transform(Xa)
         sel = np.asarray(self._select(Z, yc, len(classes)), dtype=int)
         mask = np.zeros(Xa.shape[1], bool)
         mask[keep[sel]] = True

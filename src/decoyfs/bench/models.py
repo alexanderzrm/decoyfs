@@ -223,3 +223,64 @@ MODELS = {"logreg": LogReg, "knn": KNNGPU, "xgb": XGB, "mlp": MLP,
 CORE_MODELS = ("logreg", "knn", "xgb", "mlp")
 TUNED_MODELS = ("logreg_t", "knn_t", "xgb_t", "mlp_t")
 FOUNDATION_MODELS = ("realmlp",)
+_BUILTIN_MODELS = frozenset(MODELS)
+
+
+class _SklearnModel:
+    """Adapter that gives any scikit-learn classifier the ``M(seed).fit(X, y).predict_proba(X)`` interface."""
+
+    def __init__(self, est, seed=0):
+        from sklearn.base import clone
+        self.m = clone(est)
+        if "random_state" in self.m.get_params():
+            self.m.set_params(random_state=seed)
+
+    def fit(self, X, y):
+        self.m.fit(X, y)
+        return self
+
+    def predict_proba(self, X):
+        return self.m.predict_proba(X)
+
+
+def register_model(name, factory, overwrite=False):
+    """Add a downstream model for :func:`decoyfs.compare_selectors`.
+
+    ``factory(seed)`` returns an object with ``fit(X, y)`` (``X`` float32 ``(n, d)``, ``y`` integer codes ``0..K-1``)
+    and ``predict_proba(X) -> (n, K)`` class probabilities (columns in code order). A class ``M(seed)`` works; so does
+    a scikit-learn classifier *instance* (it is cloned and its ``random_state`` set from the fold seed).
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError("The model name must be a non-empty string.")
+    if name in _BUILTIN_MODELS:
+        raise ValueError(f"{name!r} is a built-in model; use another name.")
+    if name in MODELS and not overwrite:
+        raise ValueError(f"A model called {name!r} already exists (use overwrite=True to replace it).")
+    MODELS[name] = _model_factory(factory)
+
+
+def unregister_model(name):
+    if name in _BUILTIN_MODELS:
+        raise ValueError(f"{name!r} is a built-in model.")
+    MODELS.pop(name, None)
+
+
+def list_models():
+    return sorted(MODELS)
+
+
+def _model_factory(spec):
+    if isinstance(spec, str):
+        if spec not in MODELS:
+            raise ValueError(f"Unknown model {spec!r}. Available: {list_models()}")
+        return MODELS[spec]
+    if hasattr(spec, "fit") and hasattr(spec, "predict_proba") and not isinstance(spec, type):
+        return lambda seed, _e=spec: _SklearnModel(_e, seed)
+    if callable(spec):
+        return spec
+    raise TypeError("model must be a registered name, a class/factory M(seed) or a classifier with fit/predict_proba.")
+
+
+def resolve_model(spec):
+    """Return a factory ``seed -> model`` from a name, a class/factory or a scikit-learn classifier instance."""
+    return _model_factory(spec)

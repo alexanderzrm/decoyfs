@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -108,18 +109,112 @@ def _encode(df):
     return np.column_stack(cols), names
 
 
+def _fetch_parquet(data_id, target=None):
+    """Fallback for recent OpenML datasets that only exist as parquet (the ARFF URL returns 404)."""
+    import json
+    import urllib.request
+
+    import pandas as pd
+    desc = json.load(urllib.request.urlopen(f"https://www.openml.org/api/v1/json/data/{int(data_id)}"))["data_set_description"]
+    tgt = target or desc.get("default_target_attribute")
+    if not tgt or "," in str(tgt):
+        raise ValueError("no unique target column; set `target` in the registry")
+    df = pd.read_parquet(desc["parquet_url"])
+    drop = [c for k in ("ignore_attribute", "row_id_attribute") for c in
+            (desc.get(k) if isinstance(desc.get(k), list) else [desc.get(k)] if desc.get(k) else [])]
+    data = df.drop(columns=[c for c in [tgt, *drop] if c in df.columns])
+    return data, df[tgt]
+
+
+def fetch_openml_arrays(data_id, target=None):
+    """Download one OpenML dataset and return ``(X, y, names, info)`` with the same encoding as the registry."""
+    from sklearn.datasets import fetch_openml
+    kw = {"target_column": target} if target else {}
+    try:
+        d = fetch_openml(data_id=int(data_id), as_frame=True, parser="auto", **kw)
+        data, tgt = d.data, d.target
+        if tgt is None or getattr(tgt, "ndim", 1) != 1:
+            raise ValueError("no unique target column; set `target` in the registry")
+    except Exception as e:  # noqa: BLE001
+        if "Sparse ARFF" in str(e):
+            import pandas as pd
+            d = fetch_openml(data_id=int(data_id), as_frame=False, parser="auto", **kw)
+            data = pd.DataFrame(d.data.toarray() if hasattr(d.data, "toarray") else d.data,
+                                columns=list(d.feature_names))
+            tgt = pd.Series(d.target)
+        elif "404" in str(e):
+            data, tgt = _fetch_parquet(data_id, target)
+        else:
+            raise
+    X, names = _encode(data)
+    _, y = np.unique(tgt.astype(str).to_numpy(), return_inverse=True)
+    n_cat = int(sum(s.dtype.name in ("category", "object", "bool", "string") for _, s in data.items()))
+    return X, y, names, dict(n_cols_raw=int(data.shape[1]), n_cat_raw=n_cat)
+
+
+def fetch_uci_arrays(uci_id, target=None):
+    """Download one UCI Machine Learning Repository dataset (``pip install ucimlrepo``) with the registry encoder.
+
+    ``target``: name of the target column when the dataset has several. Returns ``(X, y, names, info)``.
+    """
+    try:
+        import truststore
+        truststore.inject_into_ssl()
+    except Exception:  # noqa: BLE001
+        pass
+    from ucimlrepo import fetch_ucirepo
+    d = fetch_ucirepo(id=int(uci_id))
+    feats, tg = d.data.features, d.data.targets
+    if tg is None or tg.shape[1] < 1:
+        raise ValueError("no target column")
+    if tg.shape[1] > 1:
+        if not target or target not in tg.columns:
+            raise ValueError(f"several targets {list(tg.columns)}; set `target` in the registry")
+        tg = tg[[target]]
+    tgt = tg.iloc[:, 0]
+    ok = tgt.notna().to_numpy()
+    feats = feats.loc[:, ~feats.columns.duplicated()]
+    X, names = _encode(feats[ok].reset_index(drop=True))
+    _, y = np.unique(tgt[ok].astype(str).to_numpy(), return_inverse=True)
+    n_cat = int(sum(s.dtype.name in ("category", "object", "bool", "string") for _, s in feats.items()))
+    return X, y, names, dict(n_cols_raw=int(feats.shape[1]), n_cat_raw=n_cat)
+
+
 def _load_real(name):
     path = os.path.join(CACHE, f"{name}.npz")
     if os.path.exists(path):
         z = np.load(path, allow_pickle=True)
         return z["X"], z["y"], list(z["names"])
-    from sklearn.datasets import fetch_openml
-    d = fetch_openml(data_id=REAL[name], as_frame=True, parser="auto")
-    X, names = _encode(d.data)
-    classes, y = np.unique(d.target.astype(str).to_numpy(), return_inverse=True)
+    if name.startswith("uci-"):
+        X, y, names, _ = fetch_uci_arrays(REAL[name], TARGET.get(name))
+    else:
+        X, y, names, _ = fetch_openml_arrays(REAL[name], TARGET.get(name))
     os.makedirs(CACHE, exist_ok=True)
     np.savez_compressed(path, X=X, y=y, names=np.array(names, dtype=object))
     return X, y, names
+
+
+# Extra datasets registered at run time (e.g. the blind-validation collection of a study) from a CSV with columns
+# ``short, data_id`` and optionally ``target, min_class``. Existing short names cannot be overwritten.
+TARGET: dict = {}
+MIN_CLASS: dict = {}
+
+
+def register_registry(path):
+    """Register the datasets of a CSV registry (see above) so they can be used by name in ``load_dataset``."""
+    import pandas as pd
+    names = []
+    for r in pd.read_csv(path).to_dict("records"):
+        s = str(r["short"])
+        if s in REAL and REAL[s] != int(r["data_id"]) or s in SYN or s in SYN2:
+            raise ValueError(f"short name '{s}' collides with a built-in dataset")
+        REAL[s] = int(r["data_id"])
+        if isinstance(r.get("target"), str) and r["target"]:
+            TARGET[s] = r["target"]
+        if pd.notna(r.get("min_class")):
+            MIN_CLASS[s] = int(r["min_class"])
+        names.append(s)
+    return names
 
 
 def make_synthetic(name, seed=0):
@@ -219,14 +314,30 @@ def make_synthetic2(name, seed=0):
     return _finish(name, X, y, truth, rng, c["heavy"], c)
 
 
-def load_dataset(name, max_n=None, seed=0, min_class=10):
-    if name in SYN2:
-        ds = make_synthetic2(name, seed)
-    elif name in SYN:
-        ds = make_synthetic(name, seed)
+SEED_STRIDE = 1_000_000
+_SEEDED = re.compile(r"^(syn\d+)_s(\d+)$")
+
+
+def split_seeded(name):
+    """``'syn07_s3'`` -> ``('syn07', 3)``; any other name -> ``(name, 0)``. Replicate ``k`` of a synthetic scenario uses seeds
+    shifted by ``k * SEED_STRIDE``, so it never collides with the seeds of another scenario or of replicate 0."""
+    m = _SEEDED.match(name)
+    if m and (m.group(1) in SYN or m.group(1) in SYN2):
+        return m.group(1), int(m.group(2))
+    return name, 0
+
+
+def load_dataset(name, max_n=None, seed=0, min_class=None):
+    base, rep = split_seeded(name)
+    min_class = MIN_CLASS.get(base, 10) if min_class is None else min_class
+    if base in SYN2:
+        ds = make_synthetic2(base, seed + SEED_STRIDE * rep)
+    elif base in SYN:
+        ds = make_synthetic(base, seed + SEED_STRIDE * rep)
     else:
         X, y, names = _load_real(name)
         ds = Dataset(name, X, y, names, None, dict(kind="real"))
+    ds.name = name
     # clases demasiado pequeñas para CV estratificada
     cnt = np.bincount(ds.y)
     keep_c = np.where(cnt >= min_class)[0]
